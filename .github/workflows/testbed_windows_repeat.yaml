@@ -1,0 +1,126 @@
+# Disposable routing only; retire this workflow with the testbed after owner acceptance.
+name: Disposable Windows spec repeat
+
+on:
+  push:
+    branches:
+      - testbed/repeat-prebeta-a2bebefa-20261219
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  authorize:
+    # Check repository roles before any checkout or Windows execution.
+    if: >-
+      github.repository == 'Lich5/lich-6' &&
+      ((github.event_name == 'push' &&
+        github.ref == 'refs/heads/testbed/repeat-prebeta-a2bebefa-20261219') ||
+       github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      allowed: ${{ steps.admin.outputs.allowed }}
+      attempt: ${{ steps.admin.outputs.attempt }}
+    steps:
+      - name: Require repository admin permission for both actors
+        id: admin
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          ORIGINAL_ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          AUTHORIZATION_ATTEMPT: ${{ github.run_attempt }}
+        with:
+          script: |
+            core.setOutput('allowed', 'false');
+            try {
+              for (const actor of [process.env.ORIGINAL_ACTOR, process.env.TRIGGERING_ACTOR]) {
+                if (!actor) throw new Error('Missing workflow actor');
+                const response = await github.rest.repos.getCollaboratorPermissionLevel({
+                  ...context.repo, username: actor,
+                });
+                if (response?.status !== 200 || response.data?.permission !== 'admin') {
+                  core.notice('Both workflow actors must have repository admin permission.');
+                  return;
+                }
+              }
+              core.setOutput('attempt', process.env.AUTHORIZATION_ATTEMPT);
+              core.setOutput('allowed', 'true');
+            } catch (error) {
+              core.setFailed(`Could not verify repository admin permissions: ${error.message}`);
+            }
+
+  windows_repeat:
+    needs: authorize
+    # Partial re-runs must not reuse authorization from an earlier attempt.
+    if: needs.authorize.outputs.allowed == 'true' && needs.authorize.outputs.attempt == github.run_attempt
+    name: Native Windows spec repeat
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      # Same slow-example allowance the Linux four-worker job uses.
+      RSPEC_SLOW_EXAMPLE_SECONDS: '60'
+      REPEAT_SPEC: spec/lib/common/activation_script_candidates_spec.rb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: '4.0.10'
+          windows-toolchain: none
+          bundler: none
+          bundler-cache: false
+      - name: Record runner and candidate
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force tmp/windows-webui | Out-Null
+          [ordered]@{
+            sha = $env:GITHUB_SHA
+            run = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+            attempt = $env:GITHUB_RUN_ATTEMPT
+            os = $env:RUNNER_OS
+            image = $env:ImageVersion
+            ruby = (& ruby --version)
+            devkit = $env:RI_DEVKIT
+            gem_home = (& ruby -e 'puts Gem.dir')
+          } | ConvertTo-Json | Set-Content tmp/windows-webui/runner.json
+      - name: Prepare the production Windows runtime
+        shell: pwsh
+        run: ./.github/scripts/windows_runtime_prepare.ps1
+      - name: Install RSpec separately from the runtime
+        shell: pwsh
+        run: |
+          # Test tooling must not select or replace production runtime gems.
+          $toolHome = Join-Path $env:RUNNER_TEMP 'lich-test-gems'
+          & gem install rspec --version 3.13.2 --no-document --install-dir $toolHome
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $runtimePaths = & ruby -e 'puts Gem.path.join(File::PATH_SEPARATOR)'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "GEM_PATH=$toolHome$([IO.Path]::PathSeparator)$runtimePaths" | Out-File $env:GITHUB_ENV -Append
+          (Join-Path $toolHome 'bin') | Out-File $env:GITHUB_PATH -Append
+      - name: Verify nested RSpec executable discovery
+        shell: pwsh
+        run: |
+          & ruby -S rspec --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Repeat one spec file alone and under load
+        shell: pwsh
+        run: |
+          & ruby .github/scripts/testbed_repeat_spec.rb
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload repeat results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-repeat-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            tmp/windows-repeat/
+            tmp/windows-webui/runner.json
+          if-no-files-found: warn
+          retention-days: 14
