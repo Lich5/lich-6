@@ -1,9 +1,9 @@
 # Remove this testbed route after the RFC 2708 measurements are accepted.
-name: RFC 2708 hosted comparison
+name: RFC 2708 isolated diagnostics
 
 on:
   push:
-    branches: [testbed/windows-ci-2708-20261221]
+    branches: [testbed/windows-ci-2708-replays-20261221]
 
 permissions:
   contents: read
@@ -13,7 +13,7 @@ jobs:
     if: >-
       github.repository == 'Lich5/lich-6' &&
       github.event_name == 'push' &&
-      github.ref == 'refs/heads/testbed/windows-ci-2708-20261221'
+      github.ref == 'refs/heads/testbed/windows-ci-2708-replays-20261221'
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
@@ -53,43 +53,29 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
         source:
           - {layer: baseline, sha: '7bae9161269b9e9e37e126513ad27e07be433c66'}
-          - {layer: l0, sha: '225ae826e18b00a12e49f824bc5ca78822f5667c'}
-          - {layer: l1, sha: 'd007ebdd080bf314f992bc6147df5126201a4109'}
-          - {layer: l2, sha: '40e1b6e1ceaa30eeb2842af53023bdfd47402374'}
-          - {layer: l3, sha: 'a3cb9e6d8cc2de8f997a79aca4317676f5158d82'}
           - {layer: l4, sha: '78dde0b4579bea938025d70685b948cd3a808699'}
-    name: ${{ matrix.source.layer }} on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    name: Windows diagnostics for ${{ matrix.source.layer }}
+    runs-on: windows-latest
+    timeout-minutes: 20
     env:
       RSPEC_SLOW_EXAMPLE_SECONDS: '60'
       SOURCE_SHA: ${{ matrix.source.sha }}
-      FULL_SUITE_OUT: tmp/measurement
-      SUITE: ${{ matrix.source.layer == 'baseline' && 'tmp/driver/.github/scripts/windows_full_suite.rb' || '.github/scripts/windows_full_suite.rb' }}
+      LAYER: ${{ matrix.source.layer }}
+      PARALLEL_TEST_GROUPS: '4'
+      TEST_ENV_NUMBER: ''
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ matrix.source.sha }}
-      # The baseline predates the runner. Use only the l0 driver outside spec/.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: matrix.source.layer == 'baseline'
-        with:
-          persist-credentials: false
-          ref: '225ae826e18b00a12e49f824bc5ca78822f5667c'
-          path: tmp/driver
-          sparse-checkout: .github/scripts
       - name: Verify source
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          test -f "$SUITE"
           mkdir -p tmp/measurement
           git rev-parse HEAD > tmp/measurement/revision.txt
-          git hash-object "$SUITE" >> tmp/measurement/revision.txt
           echo "run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT harness=$GITHUB_SHA os=$RUNNER_OS image=$ImageOS $ImageVersion" >> tmp/measurement/revision.txt
       - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         if: runner.os == 'Windows'
@@ -120,79 +106,56 @@ jobs:
         run: |
           & ruby -S rspec --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
-        if: runner.os == 'Linux'
-        env:
-          BUNDLE_WITHOUT: 'gtk:vscode:profanity'
-        with:
-          bundler-cache: true
-      - name: Measure Windows using the submitted driver
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          & ruby --version | Add-Content tmp/measurement/revision.txt
-          & ruby $env:SUITE
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Measure Linux using the submitted driver
-        if: runner.os == 'Linux'
-        env:
-          BUNDLE_WITHOUT: 'gtk:vscode:profanity'
-        run: |
-          ruby --version >> tmp/measurement/revision.txt
-          bundle --version >> tmp/measurement/revision.txt
-          bundle exec ruby -S rspec --version
-          bundle exec ruby "$SUITE"
-      - name: Exercise the submitted Windows report
-        if: runner.os == 'Windows' && matrix.source.layer != 'baseline'
-        shell: pwsh
-        env:
-          WINDOWS_SUITE_MODE: report
-          WINDOWS_SKIP_LIMIT: ${{ matrix.source.layer == 'l4' && '15' || '0' }}
-        run: |
-          & ruby .github/scripts/windows_full_suite_report.rb
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Keep the Linux grouped control separate from per-file evidence
-        if: runner.os == 'Linux'
-        env:
-          BUNDLE_WITHOUT: 'gtk:vscode:profanity'
-        run: |
-          status=0
-          bundle exec parallel_rspec -n 4 --serialize-stdout -o "--seed 1" spec > tmp/measurement/grouped.log 2>&1 || status=$?
-          echo "$status" > tmp/measurement/grouped.exit
-          tail -n 14 tmp/measurement/grouped.log
-      - name: Preserve original results before diagnostics
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rfc2708-${{ matrix.source.layer }}-${{ runner.os }}-${{ github.run_attempt }}
-          path: tmp/measurement/
-          if-no-files-found: error
-          retention-days: 14
-      - name: Replay tip failures individually with their recorded seeds
-        if: runner.os == 'Windows' && matrix.source.layer == 'l4'
-        timeout-minutes: 15
+      - name: Replay only the discrepant cases
         shell: ruby {0}
         run: |
           require 'json'
           require 'rbconfig'
-          Dir.mkdir('tmp/replays')
-          Dir['tmp/measurement/json/*.json'].sort.each do |file|
-            data = JSON.parse(File.read(file, encoding: 'UTF-8'))
-            data.fetch('examples').each_with_index do |example, index|
-              next unless example['status'] == 'failed'
-              id = example.fetch('id')
-              base = "tmp/replays/#{File.basename(file, '.json')}-#{index}"
-              puts "Replay #{id} seed #{data['seed']}"
-              args = [RbConfig.ruby, '-S', 'rspec', id, '--format', 'json', '--out', "#{base}.json"]
-              args.push('--seed', data['seed'].to_s) if data['seed']
-              system(*args, out: "#{base}.log", err: [:child, :out])
+          require 'tmpdir'
+          root = 'tmp/measurement'
+          probes = { ruby: RUBY_DESCRIPTION, long_bytes: [0].pack('l!').bytesize }
+          [-(2**62), -4].each do |index|
+            probes[index] = begin
+              [].delete_at(index)
+            rescue RangeError => error
+              error.message
             end
           end
-      - name: Save isolated replays
-        if: ${{ !cancelled() && runner.os == 'Windows' && matrix.source.layer == 'l4' }}
+          Dir.mktmpdir do |dir|
+            source = File.join(dir, 'source')
+            File.write(source, 'example')
+            begin
+              link = File.join(dir, 'link')
+              File.symlink(source, link)
+              probes[:symlink] = File.symlink?(link)
+            rescue SystemCallError, NotImplementedError => e
+              probes[:symlink] = e.class.name
+            end
+          end
+          File.write("#{root}/probes.json", JSON.generate(probes))
+          def replay(name, spec, seed, count)
+            count.times do |n|
+              base = "tmp/measurement/#{name}-#{n + 1}"
+              args = [RbConfig.ruby, '-S', 'rspec', spec, '--format', 'json', '--out', "#{base}.json"]
+              args.push('--seed', seed.to_s) if seed
+              system(*args, out: "#{base}.log", err: [:child, :out])
+              puts "#{name} attempt #{n + 1} exit #{$?.exitstatus}"
+            end
+          end
+          if ENV.fetch('LAYER') == 'baseline'
+            file = 'spec/lib/common/script_lifecycle_spec.rb'
+            replay('lifecycle-file', file, 22435, 3)
+            replay('lifecycle-only', file + '[1:8:34]', 22435, 10)
+          else
+            replay('reporter', 'spec/lib/dragonrealms/drinfomon/drexpmonitor_spec.rb[1:12:1]', 53698, 8)
+            replay('deadline', 'spec/lib/webui/http_response_write_deadline_spec.rb[1:2]', 39628, 8)
+            replay('timeout', 'spec/lib/gemcheck_spec.rb[1:29:3]', nil, 8)
+          end
+      - name: Save diagnostic evidence
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rfc2708-isolated-${{ github.run_attempt }}
-          path: tmp/replays/
-          if-no-files-found: warn
+          name: rfc2708-replays-${{ matrix.source.layer }}-${{ github.run_attempt }}
+          path: tmp/measurement/
+          if-no-files-found: error
           retention-days: 14
