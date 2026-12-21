@@ -58,13 +58,13 @@ jobs:
     needs: authorize
     # Partial re-runs must not reuse authorization from an earlier attempt.
     if: needs.authorize.outputs.allowed == 'true' && needs.authorize.outputs.attempt == github.run_attempt
-    name: Placement ${{ matrix.variant }} at ${{ matrix.scale }}
+    name: Placement ${{ matrix.option }} at ${{ matrix.scale }}
     runs-on: windows-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        variant: [current, fixed]
+        option: [none, backgrounding, occlusion]
         scale: ['1', '1.25']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -112,21 +112,20 @@ jobs:
       - name: Start the real launcher from saved positions
         shell: pwsh
         env:
-          PLACEMENT_EXPECT: ${{ matrix.variant }}
+          PLACEMENT_EXPECT: ${{ matrix.option == 'none' && 'partial' || 'all' }}
+          PLACEMENT_SWITCHES: ${{ matrix.option == 'backgrounding' && '--disable-backgrounding-occluded-windows' || matrix.option == 'occlusion' && '--disable-features=CalculateNativeWinOcclusion' || '' }}
           PLACEMENT_SCALES: ${{ matrix.scale }}
           PLACEMENT_LOG: tmp/windows-webui/placement.jsonl
         run: |
-          # The control runs the renderer as it is without the fix.
-          if ($env:PLACEMENT_EXPECT -eq 'current') { Copy-Item testbed/app.current.js lib/webui/assets/app.js -Force }
           & ruby -S rspec spec/lib/webui/placement_probe_spec.rb --format documentation
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Geometry examples on Windows
-        if: ${{ !cancelled() && matrix.variant == 'fixed' }}
+        if: ${{ !cancelled() && matrix.option == 'none' }}
         run: node --test spec/webui/webui_window_geometry_test.cjs
       - name: Upload measurements
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: placement-${{ matrix.variant }}-${{ matrix.scale }}-${{ github.run_attempt }}
+          name: placement-${{ matrix.option }}-${{ matrix.scale }}-${{ github.run_attempt }}
           path: tmp/windows-webui/
           retention-days: 14

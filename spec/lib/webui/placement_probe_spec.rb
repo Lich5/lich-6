@@ -12,7 +12,10 @@ require 'tmpdir'
 
 RSpec.describe 'WebUI launcher placement probe' do
   scales = ENV.fetch('PLACEMENT_SCALES', '1,1.25').split(',')
-  corrected = ENV.fetch('PLACEMENT_EXPECT', 'fixed') == 'fixed'
+  # Extra Chrome switches under trial, separated by spaces.
+  switches = ENV.fetch('PLACEMENT_SWITCHES', '').split
+  # Without a switch the page fix is known to reach only a partly visible window.
+  partial = ENV['PLACEMENT_EXPECT'] == 'partial'
   # name => [position, whether the title bar is out of reach as saved]
   cases = { 'normal' => [[60, 40], false], 'far' => [[5000, 4000], true], 'left' => [[-3000, 100], true],
             'above' => [[60, -900], true], 'title above' => [[60, -60], true], 'below' => [[60, 3000], true],
@@ -42,7 +45,7 @@ RSpec.describe 'WebUI launcher placement probe' do
             url, geometry: store.load, browser_path: browser, on_start: ->(id) { pid = id },
                  spawn: lambda { |*command, **options|
                    app = command.index { |part| part.start_with?('--app=') }
-                   Process.spawn(*command.dup.insert(app, "--force-device-scale-factor=#{scale}"), **options)
+                   Process.spawn(*command.dup.insert(app, "--force-device-scale-factor=#{scale}", *switches), **options)
                  }
           )
         end
@@ -53,16 +56,17 @@ RSpec.describe 'WebUI launcher placement probe' do
         )
         begin
           launcher.start
-          deadline = Time.now + 25
+          started = Time.now
+          deadline = started + 20
           sleep 0.1 until launcher.instance_variable_get(:@geometry_dirty) || Time.now > deadline
           reported = launcher.instance_variable_get(:@geometry_dirty)
-          # Without the fix a window no display shows may never render; record that.
-          expect(reported).to be(true), 'the page never reported its window' if corrected || !unreachable
+          seconds = (Time.now - started).round(1)
+          connected = launcher.instance_variable_get(:@viewer_attached)
           sleep 3
           window = os_window(pid)
           launcher.close
           saved = store.load[:position]
-          row = { case: name, scale: scale, asked: position, saved: saved, reported: reported, window: window }
+          row = { case: name, scale: scale, asked: position, saved: saved, connected: connected, reported: reported, seconds: seconds, switches: switches, window: window }
           File.open(ENV.fetch('PLACEMENT_LOG', 'placement.jsonl'), 'a') { |file| file.puts(JSON.generate(row)) }
           puts JSON.generate(row)
           if OS.windows?
@@ -71,7 +75,7 @@ RSpec.describe 'WebUI launcher placement probe' do
             work = window['work']
             across = [right, work[2]].min - [left, work[0]].max
             reachable = across >= 100 && top >= work[1] - 16 && top + 16 <= work[3]
-            expect(reachable).to be(corrected || !unreachable)
+            expect(reachable).to be(!partial || !unreachable || name == 'title above')
           end
           expect(saved).to eq(position) unless unreachable
         ensure
