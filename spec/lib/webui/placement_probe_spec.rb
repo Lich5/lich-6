@@ -12,14 +12,17 @@ require 'tmpdir'
 
 RSpec.describe 'WebUI launcher placement probe' do
   scales = ENV.fetch('PLACEMENT_SCALES', '1,1.25').split(',')
-  # Extra Chrome switches under trial, separated by spaces.
-  switches = ENV.fetch('PLACEMENT_SWITCHES', '').split
-  # Without a switch the page fix is known to reach only a partly visible window.
-  partial = ENV['PLACEMENT_EXPECT'] == 'partial'
+  # The control drops the switch and only records what an unreachable window does.
+  control = ENV['PLACEMENT_CONTROL'] == 'true'
   # name => [position, whether the title bar is out of reach as saved]
   cases = { 'normal' => [[60, 40], false], 'far' => [[5000, 4000], true], 'left' => [[-3000, 100], true],
             'above' => [[60, -900], true], 'title above' => [[60, -60], true], 'below' => [[60, 3000], true],
             'issue 2710' => [[3746, 1112], true] }
+
+  def edge_path
+    roots = ENV.values_at('PROGRAMFILES(X86)', 'PROGRAMFILES').compact
+    roots.map { |root| File.join(root, 'Microsoft/Edge/Application/msedge.exe') }.find { |path| File.file?(path) } || raise('Edge not found')
+  end
 
   def os_window(pid)
     return unless OS.windows?
@@ -38,21 +41,23 @@ RSpec.describe 'WebUI launcher placement probe' do
         service = Lich::WebUI::Service.new
         pid = nil
         launcher = nil
-        # The launcher's own arguments; only the display scale is added, before --app.
-        browser = Lich::WebUI::BrowserLauncher.app_browser_path
-        opener = lambda do |url|
-          Lich::WebUI::BrowserLauncher.open(
-            url, geometry: store.load, browser_path: browser, on_start: ->(id) { pid = id },
-                 spawn: lambda { |*command, **options|
-                   app = command.index { |part| part.start_with?('--app=') }
-                   Process.spawn(*command.dup.insert(app, "--force-device-scale-factor=#{scale}", *switches), **options)
-                 }
-          )
+        # The launcher opens its own window. The probe adds the display scale, and
+        # the control removes the switch under test.
+        browser = ENV['PLACEMENT_BROWSER'] == 'edge' ? edge_path : Lich::WebUI::BrowserLauncher.app_browser_path
+        used = nil
+        allow(Process).to receive(:spawn).and_wrap_original do |original, *command, **options|
+          app = command.index { |part| part.to_s.start_with?('--app=') }
+          next original.call(*command, **options) unless app
+
+          command.insert(app, "--force-device-scale-factor=#{scale}")
+          command.delete(Lich::WebUI::BrowserLauncher::RUN_WHILE_UNSEEN) if control
+          used = command.grep(/\A--disable-backgrounding/)
+          pid = original.call(*command, **options)
         end
         launcher = Lich::Common::WebUILauncher.new(
           data_dir: dir, catalog: fixtures::ReduxCatalogFixture.new(entries: []), service: service,
           executor: fixtures::ImmediateExecutor.new, geometry_store: store, on_launch: proc {},
-          browser_open: opener, frontend_locator: fixtures::ReduxFrontendLocator
+          browser_path: browser, frontend_locator: fixtures::ReduxFrontendLocator
         )
         begin
           launcher.start
@@ -66,7 +71,7 @@ RSpec.describe 'WebUI launcher placement probe' do
           window = os_window(pid)
           launcher.close
           saved = store.load[:position]
-          row = { case: name, scale: scale, asked: position, saved: saved, connected: connected, reported: reported, seconds: seconds, switches: switches, window: window }
+          row = { case: name, scale: scale, asked: position, saved: saved, connected: connected, reported: reported, seconds: seconds, browser: File.basename(browser), switches: used, window: window }
           File.open(ENV.fetch('PLACEMENT_LOG', 'placement.jsonl'), 'a') { |file| file.puts(JSON.generate(row)) }
           puts JSON.generate(row)
           if OS.windows?
@@ -75,7 +80,7 @@ RSpec.describe 'WebUI launcher placement probe' do
             work = window['work']
             across = [right, work[2]].min - [left, work[0]].max
             reachable = across >= 100 && top >= work[1] - 16 && top + 16 <= work[3]
-            expect(reachable).to be(!partial || !unreachable || name == 'title above')
+            expect(reachable).to be(true) unless control && unreachable
           end
           expect(saved).to eq(position) unless unreachable
         ensure
