@@ -4,3 +4,4 @@ This note belongs to PR 2 of the test stack.
 It is text only. No code reads it.
 Revision: 1
 Added line: this is the PR 2 change for the restack test.
+Second added line: this is the PR 2 change for the Rebase stack button test.
