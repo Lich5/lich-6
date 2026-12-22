@@ -1,66 +1,56 @@
-# Full Ruby suite on Windows, as a measurement.
-#
-# Linux runs every spec on every pull request (ci.yml). Windows ran only the
-# WebUI paths in windows_webui.yaml. This job runs all of spec/ on the hosted
-# Windows runner with the production runtime, compares the result with
-# spec/support/windows_known_failures.txt, and reports:
-#   - whether the run is a complete measurement at all
-#   - failures that are not on the list (new Windows breakage)
-#   - what became of each list entry: failed again, passed, skipped, pending
-#   - how many examples are skipped on Windows, against a pinned limit
-#
-# WINDOWS_SUITE_MODE below is "report": the job states what it found and does
-# not fail a pull request. It is not part of ci-gate, has no schedule and
-# changes no release behaviour. The plan for making it required is in the
-# Windows RFC (elanthia-online/lich-5#2708).
-#
-# Which changes run it
-# - The "select" job makes the decision the Linux suite makes: it reads the
-#   ignore set from the preflight step in ci.yml (windows_full_suite_select.rb),
-#   so a docs-only change skips both suites. Two paths select this job though
-#   the Linux suite ignores them: this file and .gitattributes (the line ends
-#   of the Windows checkout). The runner scripts and the list are outside the
-#   Linux ignore set already.
-# - The workflow starts on every pull request, so a change that selects no
-#   tests still gets a visible summary saying so.
-# - If the changed files cannot be listed, the select job fails. It never
-#   reports a skip it could not justify.
-#
-# A run can also be started by hand on any branch, with the grouping, the seed
-# and (to run stored units again) nothing more than the inputs below.
-name: Windows full suite
+# Retire this testbed variant after the RFC 2708 R3 comparison is accepted.
+# Use the submitted Windows jobs, gated to admin pushes on one testbed ref.
+name: RFC 2708 R3 Windows full suite
 
 on:
-  pull_request:
   push:
-    branches:
-      - main
-  workflow_dispatch:
-    inputs:
-      grouping:
-        description: 'file: one RSpec process per spec file. grouped: the four families, four groups each.'
-        type: choice
-        options: [file, grouped]
-        default: file
-      seed:
-        description: 'RSpec seed for every process (empty picks one)'
-        type: string
-        default: ''
-      specs:
-        description: 'Comma-separated spec files for a partial diagnostic run (empty runs the suite)'
-        type: string
-        default: ''
+    branches: [testbed/rfc2708-r3-20261222]
 
 permissions:
   contents: read
-  pull-requests: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  authorize:
+    if: >-
+      github.repository == 'Lich5/lich-6' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/testbed/rfc2708-r3-20261222'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      allowed: ${{ steps.admin.outputs.allowed }}
+      attempt: ${{ steps.admin.outputs.attempt }}
+    steps:
+      - name: Require repository admin permission for both actors
+        id: admin
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          ORIGINAL_ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          AUTHORIZATION_ATTEMPT: ${{ github.run_attempt }}
+        with:
+          script: |
+            core.setOutput('allowed', 'false');
+            try {
+              for (const actor of [process.env.ORIGINAL_ACTOR, process.env.TRIGGERING_ACTOR]) {
+                if (!actor) throw new Error('Missing workflow actor');
+                const response = await github.rest.repos.getCollaboratorPermissionLevel({
+                  ...context.repo, username: actor,
+                });
+                if (response?.status !== 200 || response.data?.permission !== 'admin') {
+                  core.notice('Both workflow actors must have repository admin permission.');
+                  return;
+                }
+              }
+              core.setOutput('attempt', process.env.AUTHORIZATION_ATTEMPT);
+              core.setOutput('allowed', 'true');
+            } catch (error) {
+              core.setFailed(`Could not verify repository admin permissions: ${error.message}`);
+            }
+
   select:
+    needs: authorize
+    if: needs.authorize.outputs.allowed == 'true' && needs.authorize.outputs.attempt == github.run_attempt
     name: Windows full suite selection
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -98,9 +88,17 @@ jobs:
         run: ruby .github/scripts/windows_full_suite_select.rb "$RUNNER_TEMP/changed.txt"
 
   windows_full_suite:
-    name: Windows full Ruby suite (report only)
-    needs: select
-    if: needs.select.outputs.run == 'true'
+    name: ${{ matrix.layer }} ${{ matrix.mode }} on Windows (report only)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {layer: l0, sha: '982bb479a25d5899d465c556b585f450e008bbb6', mode: file}
+          - {layer: l0, sha: '982bb479a25d5899d465c556b585f450e008bbb6', mode: grouped}
+          - {layer: l4, sha: 'fc69729081e8a5a68b4dabb357b6e3d72e30c839', mode: file}
+          - {layer: l4, sha: 'fc69729081e8a5a68b4dabb357b6e3d72e30c839', mode: grouped}
+    needs: [authorize, select]
+    if: needs.authorize.outputs.allowed == 'true' && needs.authorize.outputs.attempt == github.run_attempt && needs.select.outputs.run == 'true'
     runs-on: windows-latest
     timeout-minutes: 45
     env:
@@ -109,14 +107,26 @@ jobs:
       WINDOWS_SUITE_MODE: report
       # Examples skipped on Windows through windows_skip. Raising this number
       # is a reviewed change: each skip carries its reason in the spec.
-      WINDOWS_SKIP_LIMIT: '15'
-      FULL_SUITE_GROUPING: ${{ inputs.grouping || 'file' }}
-      FULL_SUITE_SEED: ${{ inputs.seed }}
-      FULL_SUITE_SPECS: ${{ inputs.specs }}
+      WINDOWS_SKIP_LIMIT: ${{ matrix.layer == 'l4' && '15' || '0' }}
+      FULL_SUITE_GROUPING: ${{ matrix.mode }}
+      FULL_SUITE_SEED: '20261'
+      FULL_SUITE_RETRY: ${{ matrix.layer == 'l4' && 'all' || 'new' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ matrix.sha }}
+      - name: Record and verify the candidate separately from the testbed
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ matrix.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          mkdir -p tmp/windows-full
+          git rev-parse HEAD > tmp/windows-full/revision.txt
+          git hash-object .github/scripts/windows_full_suite.rb >> tmp/windows-full/revision.txt
+          echo "run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT harness=$GITHUB_SHA os=$RUNNER_OS image=$ImageOS $ImageVersion" >> tmp/windows-full/revision.txt
       - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
           ruby-version: '4.0.10'
@@ -152,7 +162,98 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-full-${{ github.sha }}-${{ github.run_attempt }}
+          name: r3-${{ matrix.layer }}-${{ matrix.mode }}-Windows-${{ github.run_attempt }}
           path: tmp/windows-full/
           if-no-files-found: warn
+          retention-days: 14
+
+      - name: Replay one saved unit on its original worker after preserving the primary artifact
+        if: matrix.layer == 'l4'
+        timeout-minutes: 12
+        shell: ruby {0}
+        run: |
+          require 'json'
+          require 'digest'
+          require 'rbconfig'
+          root = 'tmp/windows-full'
+          plan = JSON.parse(File.read("#{root}/plan.json"))
+          chosen = plan.fetch('units').find { |u| u.fetch('worker') == 1 && u.fetch('files').include?('spec/lib/child_ruby_spec.rb') }
+          chosen ||= plan.fetch('units').find { |u| u.fetch('worker') == 1 }
+          original = Dir["#{root}/**/*"].select { |p| File.file?(p) }
+          snapshot = -> { original.to_h { |p| [p, Digest::SHA256.file(p).hexdigest] } }
+          before = snapshot.call
+          env = { 'FULL_SUITE_PLAN' => "#{root}/plan.json", 'FULL_SUITE_UNITS' => chosen.fetch('unit'), 'FULL_SUITE_RETRY' => 'none' }
+          abort 'Replay failed' unless system(env, RbConfig.ruby, '.github/scripts/windows_full_suite.rb')
+          abort 'Source changed' unless snapshot.call == before
+          result = JSON.parse(File.read("#{root}/replay-1/summary.json"))
+          abort 'Expected partial replay' unless result.dig('run', 'partial') && result.fetch('units').size == 1
+          unit = result['units'].first
+          abort 'Worker or assignment changed' unless unit.slice('unit','files','worker') == chosen.slice('unit','files','worker')
+          abort 'Missing replay evidence' unless unit['json'] && !unit['timed_out'] && unit['load_errors'] == 0
+          puts "Verified #{before.size} source files, unit #{unit['unit']}, worker #{unit['worker']}, #{unit['examples']} examples"
+      - name: Save replay evidence separately
+        if: ${{ !cancelled() && matrix.layer == 'l4' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: r3-l4-${{ matrix.mode }}-replay-${{ github.run_attempt }}
+          path: tmp/windows-full/replay-1/
+          if-no-files-found: error
+          retention-days: 14
+
+  linux:
+    name: ${{ matrix.layer }} ${{ matrix.mode }} on Linux
+    needs: authorize
+    if: needs.authorize.outputs.allowed == 'true' && needs.authorize.outputs.attempt == github.run_attempt
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {layer: l0, sha: '982bb479a25d5899d465c556b585f450e008bbb6', mode: file}
+          - {layer: l0, sha: '982bb479a25d5899d465c556b585f450e008bbb6', mode: grouped}
+          - {layer: l4, sha: 'fc69729081e8a5a68b4dabb357b6e3d72e30c839', mode: file}
+          - {layer: l4, sha: 'fc69729081e8a5a68b4dabb357b6e3d72e30c839', mode: grouped}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      BUNDLE_WITHOUT: 'gtk:vscode:profanity'
+      RSPEC_SLOW_EXAMPLE_SECONDS: '60'
+      FULL_SUITE_GROUPING: ${{ matrix.mode }}
+      FULL_SUITE_SEED: '20261'
+      FULL_SUITE_RETRY: new
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.sha }}
+      - name: Record and verify the candidate separately from the testbed
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ matrix.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          mkdir -p tmp/windows-full
+          git rev-parse HEAD > tmp/windows-full/revision.txt
+          git hash-object .github/scripts/windows_full_suite.rb >> tmp/windows-full/revision.txt
+          echo "run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT harness=$GITHUB_SHA os=$RUNNER_OS image=$ImageOS $ImageVersion" >> tmp/windows-full/revision.txt
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          bundler-cache: true
+      - name: Run the submitted driver on Linux
+        run: |
+          bundle exec ruby .github/scripts/windows_full_suite.rb
+      - name: Retain the independent R2 Linux parallel control
+        if: matrix.mode == 'file'
+        run: |
+          status=0
+          bundle exec parallel_rspec -n 4 --serialize-stdout -o "--seed 1" spec > tmp/windows-full/grouped.log 2>&1 || status=$?
+          echo "$status" > tmp/windows-full/grouped.exit
+          tail -n 14 tmp/windows-full/grouped.log
+      - name: Preserve Linux evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: r3-${{ matrix.layer }}-${{ matrix.mode }}-Linux-${{ github.run_attempt }}
+          path: tmp/windows-full/
+          if-no-files-found: error
           retention-days: 14
