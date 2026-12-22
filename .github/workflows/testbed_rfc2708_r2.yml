@@ -1,0 +1,237 @@
+# Remove this testbed route after the RFC 2708 measurements are accepted.
+name: RFC 2708 R2 measurements
+
+on:
+  push:
+    branches: [testbed/rfc2708-r2-20261222]
+
+permissions:
+  contents: read
+
+jobs:
+  authorize:
+    if: >-
+      github.repository == 'Lich5/lich-6' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/testbed/rfc2708-r2-20261222'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      allowed: ${{ steps.admin.outputs.allowed }}
+      attempt: ${{ steps.admin.outputs.attempt }}
+    steps:
+      - name: Require repository admin permission for both actors
+        id: admin
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          ORIGINAL_ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          AUTHORIZATION_ATTEMPT: ${{ github.run_attempt }}
+        with:
+          script: |
+            core.setOutput('allowed', 'false');
+            try {
+              for (const actor of [process.env.ORIGINAL_ACTOR, process.env.TRIGGERING_ACTOR]) {
+                if (!actor) throw new Error('Missing workflow actor');
+                const response = await github.rest.repos.getCollaboratorPermissionLevel({
+                  ...context.repo, username: actor,
+                });
+                if (response?.status !== 200 || response.data?.permission !== 'admin') {
+                  core.notice('Both workflow actors must have repository admin permission.');
+                  return;
+                }
+              }
+              core.setOutput('attempt', process.env.AUTHORIZATION_ATTEMPT);
+              core.setOutput('allowed', 'true');
+            } catch (error) {
+              core.setFailed(`Could not verify repository admin permissions: ${error.message}`);
+            }
+
+  measure:
+    needs: authorize
+    if: needs.authorize.outputs.allowed == 'true' && needs.authorize.outputs.attempt == github.run_attempt
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, layer: baseline, sha: '7bae9161269b9e9e37e126513ad27e07be433c66', mode: file}
+          - {os: windows-latest, layer: d0, sha: 'c01d23e99694d476a921f89ec740a9e36875745d', mode: file}
+          - {os: windows-latest, layer: l0, sha: '8eb87dfe45240e6b0e5698b5cd87041c6bc99eed', mode: file}
+          - {os: windows-latest, layer: l0, sha: '8eb87dfe45240e6b0e5698b5cd87041c6bc99eed', mode: grouped}
+          - {os: windows-latest, layer: l1, sha: '518a0947c78b60236fc1253468490d9c66dfae88', mode: file}
+          - {os: windows-latest, layer: l2, sha: 'ebf303ece3da4a07d492a7f2e658728bc2c3372d', mode: file}
+          - {os: windows-latest, layer: l3, sha: 'bff9b6e3c8e45ab44bc2b3322b8d29914a509a8f', mode: file}
+          - {os: windows-latest, layer: l4, sha: '36b1c11b4167eeadcd7923b816ccb1b2b0e62b81', mode: file}
+          - {os: windows-latest, layer: l4, sha: '36b1c11b4167eeadcd7923b816ccb1b2b0e62b81', mode: grouped}
+          - {os: ubuntu-latest, layer: baseline, sha: '7bae9161269b9e9e37e126513ad27e07be433c66', mode: file}
+          - {os: ubuntu-latest, layer: d0, sha: 'c01d23e99694d476a921f89ec740a9e36875745d', mode: file}
+          - {os: ubuntu-latest, layer: l0, sha: '8eb87dfe45240e6b0e5698b5cd87041c6bc99eed', mode: file}
+          - {os: ubuntu-latest, layer: l1, sha: '518a0947c78b60236fc1253468490d9c66dfae88', mode: file}
+          - {os: ubuntu-latest, layer: l2, sha: 'ebf303ece3da4a07d492a7f2e658728bc2c3372d', mode: file}
+          - {os: ubuntu-latest, layer: l3, sha: 'bff9b6e3c8e45ab44bc2b3322b8d29914a509a8f', mode: file}
+          - {os: ubuntu-latest, layer: l4, sha: '36b1c11b4167eeadcd7923b816ccb1b2b0e62b81', mode: file}
+    name: ${{ matrix.layer }} ${{ matrix.mode }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      RSPEC_SLOW_EXAMPLE_SECONDS: '60'
+      SOURCE_SHA: ${{ matrix.sha }}
+      FULL_SUITE_OUT: tmp/measurement
+      FULL_SUITE_GROUPING: ${{ matrix.mode }}
+      FULL_SUITE_SEED: '20261'
+      FULL_SUITE_RETRY: ${{ (matrix.layer == 'baseline' || matrix.layer == 'd0') && 'none' || 'new' }}
+      SUITE: ${{ (matrix.layer == 'baseline' || matrix.layer == 'd0') && 'tmp/driver/.github/scripts/windows_full_suite.rb' || '.github/scripts/windows_full_suite.rb' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.sha }}
+      # Baseline and D0 borrow the L0 driver and its identical partition helper outside the measured spec tree.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: (matrix.layer == 'baseline' || matrix.layer == 'd0')
+        with:
+          persist-credentials: false
+          ref: '8eb87dfe45240e6b0e5698b5cd87041c6bc99eed'
+          path: tmp/driver
+          sparse-checkout: |
+            .github/scripts
+            spec/support
+      - name: Verify source
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -f "$SUITE"
+          mkdir -p tmp/measurement
+          git rev-parse HEAD > tmp/measurement/revision.txt
+          git hash-object "$SUITE" >> tmp/measurement/revision.txt
+          echo "run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT harness=$GITHUB_SHA os=$RUNNER_OS image=$ImageOS $ImageVersion" >> tmp/measurement/revision.txt
+          if [ -d tmp/driver ]; then
+            cmp tmp/driver/spec/support/webui_transition_suites.rb spec/support/webui_transition_suites.rb
+          fi
+      - name: Check selection on the Ubuntu image before Ruby setup
+        if: runner.os == 'Linux' && matrix.layer == 'l4'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          ruby --version > tmp/measurement/selection.txt
+          check_selection() {
+            expected="$1"
+            shift
+            printf '%s\n' "$@" > "$RUNNER_TEMP/changed.txt"
+            : > "$RUNNER_TEMP/output.txt"
+            GITHUB_OUTPUT="$RUNNER_TEMP/output.txt" GITHUB_STEP_SUMMARY="$RUNNER_TEMP/summary.txt" ruby .github/scripts/windows_full_suite_select.rb "$RUNNER_TEMP/changed.txt" >> tmp/measurement/selection.txt
+            grep -Fx "run=$expected" "$RUNNER_TEMP/output.txt"
+          }
+          check_selection false README.md docs/sample.md
+          check_selection true README.md spec/support/windows_known_failures.txt
+          check_selection true .github/workflows/windows_full_suite.yaml
+          check_selection true .gitattributes
+          check_selection true docs/moved.md lib/old.rb
+          check_selection true
+          echo 'selection checks passed' >> tmp/measurement/selection.txt
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        if: runner.os == 'Windows'
+        with:
+          ruby-version: '4.0.10'
+          windows-toolchain: none
+          bundler: none
+          bundler-cache: false
+      - name: Prepare the production Windows runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.github/scripts/windows_runtime_prepare.ps1
+      - name: Install RSpec separately from the runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # Test tooling must not select or replace production runtime gems.
+          $toolHome = Join-Path $env:RUNNER_TEMP 'lich-test-gems'
+          & gem install rspec --version 3.13.2 --no-document --install-dir $toolHome
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $runtimePaths = & ruby -e 'puts Gem.path.join(File::PATH_SEPARATOR)'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "GEM_PATH=$toolHome$([IO.Path]::PathSeparator)$runtimePaths" | Out-File $env:GITHUB_ENV -Append
+          (Join-Path $toolHome 'bin') | Out-File $env:GITHUB_PATH -Append
+      - name: Verify nested RSpec executable discovery
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & ruby -S rspec --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        if: runner.os == 'Linux'
+        env:
+          BUNDLE_WITHOUT: 'gtk:vscode:profanity'
+        with:
+          bundler-cache: true
+      - name: Measure Windows using the submitted driver
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & ruby --version | Add-Content tmp/measurement/revision.txt
+          & ruby $env:SUITE
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Measure Linux using the submitted driver
+        if: runner.os == 'Linux'
+        env:
+          BUNDLE_WITHOUT: 'gtk:vscode:profanity'
+        run: |
+          ruby --version >> tmp/measurement/revision.txt
+          bundle --version >> tmp/measurement/revision.txt
+          bundle exec ruby -S rspec --version
+          bundle exec ruby "$SUITE"
+      - name: Exercise the submitted Windows report
+        if: runner.os == 'Windows' && matrix.layer != 'baseline' && matrix.layer != 'd0'
+        shell: pwsh
+        env:
+          WINDOWS_SUITE_MODE: report
+          WINDOWS_SKIP_LIMIT: ${{ matrix.layer == 'l4' && '15' || '0' }}
+        run: |
+          & ruby .github/scripts/windows_full_suite_report.rb
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Keep the Linux grouped control separate from per-file evidence
+        if: runner.os == 'Linux'
+        env:
+          BUNDLE_WITHOUT: 'gtk:vscode:profanity'
+        run: |
+          status=0
+          bundle exec parallel_rspec -n 4 --serialize-stdout -o "--seed 1" spec > tmp/measurement/grouped.log 2>&1 || status=$?
+          echo "$status" > tmp/measurement/grouped.exit
+          tail -n 14 tmp/measurement/grouped.log
+      - name: Preserve original results before diagnostics
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: r2-${{ matrix.layer }}-${{ matrix.mode }}-${{ runner.os }}-${{ github.run_attempt }}
+          path: tmp/measurement/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Repeat tip failures using each original worker number
+        if: runner.os == 'Windows' && matrix.layer == 'l4'
+        timeout-minutes: 15
+        shell: ruby {0}
+        run: |
+          require 'json'
+          require 'rbconfig'
+          root = 'tmp/measurement'
+          summary = JSON.parse(File.read("#{root}/summary.json", encoding: 'UTF-8'))
+          units = summary.fetch('units').to_h { |u| [u.fetch('unit'), u] }
+          failures = File.readlines("#{root}/examples.jsonl", encoding: 'UTF-8').map { |line| JSON.parse(line) }.select { |r| r['s'] == 'failed' }
+          Dir.mkdir('tmp/replays')
+          failures.first(40).each_with_index do |row, i|
+            worker = units.fetch(row.fetch('u')).fetch('worker')
+            env = { 'TEST_ENV_NUMBER' => worker.zero? ? '' : (worker + 1).to_s, 'PARALLEL_TEST_GROUPS' => '4' }
+            stem = "tmp/replays/#{i}"
+            puts "Repeating #{row['id']} on worker #{worker}"
+            system(env, RbConfig.ruby, '-S', 'rspec', row.fetch('id'), '--seed', '20261', '--format', 'json', '--out', "#{stem}.json", out: "#{stem}.log", err: [:child, :out])
+            File.write("#{stem}.meta", JSON.generate({ id: row['id'], worker: worker, exit: $?.exitstatus }))
+          end
+      - name: Keep isolated replays separate
+        if: ${{ !cancelled() && runner.os == 'Windows' && matrix.layer == 'l4' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: r2-replays-${{ matrix.mode }}-${{ github.run_attempt }}
+          path: tmp/replays/
+          if-no-files-found: warn
+          retention-days: 14
