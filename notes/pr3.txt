@@ -1,0 +1,5 @@
+Stack approval test, note 3 of 5
+
+This note belongs to PR 3 of the test stack.
+It is text only. No code reads it.
+Revision: 1
